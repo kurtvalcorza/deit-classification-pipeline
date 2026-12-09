@@ -32,8 +32,8 @@ TEMPLATE = {
     # The fleet's uv isolated-environment mechanism (bart-mnli-zero-shot-classification-pipeline ee128d2, generator /2.1):
     # managed CPython, a size- and SHA-256-verified uv wheel, and a lock compiled from the pyproject pins with
     # `uv pip compile pyproject.toml --python-version 3.12 --python-platform x86_64-manylinux_2_28 --generate-hashes
-    # --only-binary :all: -o tutorials/requirements-colab.lock.txt`, transitive versions constrained to the
-    # depth-anything-depth-estimation-pipeline lock (same direct pins plus torchaudio), already run on a Colab T4.
+    # --only-binary :all: -o tutorials/requirements-colab.lock.txt`, transitive versions constrained to this
+    # repository's previous lock versions, without transformers, huggingface-hub and tokenizers (the 5.20.2 move).
     "managed_python": "3.12.12",
     "uv": {
         "version": "0.12.15",
