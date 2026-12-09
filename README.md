@@ -11,7 +11,7 @@ DIMER pipeline for **DeiT-Small** (`facebook/deit-small-patch16-224`), a data-ef
 - Upstream weight license: Apache-2.0
 - Upstream task: single-label classification over the 1000 ImageNet-1k classes
 - Repository adaptation: bounded gradient fine-tuning of a new head, with the whole network trained by default or the transformer frozen
-- Executed artifact: `pytorch_model.bin`, read with `torch.load(..., weights_only=True)` (the Hub repository has no SafeTensors file); `tf_model.h5` is recorded for provenance, never staged
+- Executed artifact: `pytorch_model.bin`, read once with `torch.load(..., weights_only=True)` (the Hub repository has no SafeTensors file) and converted to `model.converted.safetensors` (SHA-256 pinned), which is served through a strict `ViTForImageClassification.from_pretrained` load that maps the checkpoint's transformers 4.x tensor names onto the 5.x modules; `tf_model.h5` is recorded for provenance, never staged
 - Preprocessing: DeiT's own evaluation transform (bicubic resize to 256 px, centre crop 224, ImageNet mean/std), not the snapshot's `preprocessor_config.json` (224 px resize, mean/std 0.5)
 - Tutorial sample: `Cleanlab/cifar-10-subset` at commit `bb5a7aabf1d14d2d1e3e49d0d8f917bda3622f75` (MIT), `frog` and `truck` folders
 
