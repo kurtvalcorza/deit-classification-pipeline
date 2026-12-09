@@ -52,7 +52,10 @@ def test_serving_path_never_unpickles():
     for function in (DeiTPipeline.from_pretrained, pipeline_module._load_pretrained):
         source = inspect.getsource(function)
         assert "torch.load" not in source
-    assert "strict=True" in inspect.getsource(pipeline_module._load_pretrained)
+    for function in (pipeline_module._load_converted, pipeline_module._staged_from_pretrained):
+        assert "torch.load" not in inspect.getsource(function)
+    staged = inspect.getsource(pipeline_module._staged_from_pretrained)
+    assert "use_safetensors=True" in staged and "output_loading_info=True" in staged
 
 
 @pytest.fixture
@@ -79,7 +82,14 @@ def stand_in(tmp_path, pinned, monkeypatch):
     pipeline_module._write_converted(state, reference)
     monkeypatch.setattr(pipeline_module, "SOURCE_WEIGHTS_SHA256", files[1]["sha256"])
     monkeypatch.setattr(pipeline_module, "CONVERTED_SHA256", _sha(reference))
-    monkeypatch.setattr(pipeline_module, "_build_from_config", build)
+    def strict_load(_root, weights_file):
+        from safetensors.torch import load_file
+
+        model = build()
+        model.load_state_dict(load_file(str(weights_file)), strict=True)
+        return model
+
+    monkeypatch.setattr(pipeline_module, "_load_converted", strict_load)
     return torch, root, state
 
 

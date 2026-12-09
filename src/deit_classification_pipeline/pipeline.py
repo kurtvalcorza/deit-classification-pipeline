@@ -4,9 +4,10 @@ The class loads weights only from a digest-verified local snapshot (``weights/<k
 ``ViTForImageClassification`` from the pinned ``transformers`` release, built from the snapshot's
 ``config.json`` with no network access and no remote code. The pinned Hub revision's weights are a pickled
 ``pytorch_model.bin``, so the verified file is read once with ``torch.load(..., weights_only=True)`` (which
-refuses arbitrary pickled objects), strict-loaded, and converted into a safetensors file whose SHA-256 is
-pinned below. The model is served only from that conversion, with ``strict=True``; once it exists the
-pickle file is neither required nor read.
+refuses arbitrary pickled objects) and converted into a safetensors file whose SHA-256 is pinned below. The
+model is served only from that conversion, through ``ViTForImageClassification.from_pretrained`` (which
+maps the checkpoint's transformers 4.x tensor names onto the 5.x modules) with every missing, unexpected or
+mis-shaped tensor refused; once it exists the pickle file is neither required nor read.
 
 Preprocessing is DeiT's own evaluation transform (bicubic resize of the shorter side to 256 px, centre crop
 224, ImageNet mean and standard deviation), not the snapshot's ``preprocessor_config.json``, which specifies
@@ -461,9 +462,10 @@ def check_imagenet_groups(labels: Sequence[str]) -> None:
         raise ValueError(f"id2label does not follow the ImageNet-1k order at the group indices: {wrong}")
 
 
-def _build_from_config(root: Path) -> Any:
-    """``ViTForImageClassification`` with random weights from the snapshot's checked ``config.json``."""
-    from transformers import ViTConfig, ViTForImageClassification
+def _checked_config(root: Path) -> Any:
+    """The snapshot's ``config.json`` as a ``ViTConfig``, refused unless it describes DeiT-Small with an
+    ImageNet head."""
+    from transformers import ViTConfig
 
     config = ViTConfig.from_pretrained(str(root), local_files_only=True)
     drift = {
@@ -471,7 +473,79 @@ def _build_from_config(root: Path) -> Any:
     }
     if drift or config.num_labels != NUM_IMAGENET_CLASSES or ARCHITECTURE not in (config.architectures or []):
         raise ValueError(f"snapshot config.json does not describe DeiT-Small with an ImageNet head: {drift}")
-    return ViTForImageClassification(config)
+    return config
+
+
+# The file name `from_pretrained` reads in a directory. The pinned conversion keeps the Hub checkpoint's
+# transformers 4.x tensor names (`vit.encoder.layer.N.attention.attention.query.*`); transformers 5 renamed
+# the ViT modules (`vit.layers.N.attention.q_proj.*`), and only `from_pretrained` applies its checkpoint key
+# conversion, so the weights are loaded through it rather than through `load_state_dict`.
+STAGED_WEIGHTS_FILE = "model.safetensors"
+
+
+def _staged_from_pretrained(directory: Path, config: Any) -> tuple[Any, dict[str, Any]]:
+    """``ViTForImageClassification.from_pretrained`` over ``directory``, which holds exactly one file,
+    ``model.safetensors``: no pickle is reachable, nothing is downloaded and no repository code runs."""
+    import torch
+    from transformers import ViTForImageClassification
+
+    staged = sorted(p.name for p in directory.iterdir())
+    if staged != [STAGED_WEIGHTS_FILE]:
+        raise RuntimeError(f"refusing to load: the staging directory holds {staged}, not one weights file")
+    model, info = ViTForImageClassification.from_pretrained(
+        str(directory),
+        config=config,
+        local_files_only=True,
+        trust_remote_code=False,
+        use_safetensors=True,
+        output_loading_info=True,
+        dtype=torch.float32,
+    )
+    return model, info
+
+
+def _load_converted(root: Path, weights_file: Path) -> Any:
+    """The model from ``config.json`` with every weight from ``weights_file``, a safetensors file that must
+    hash to `CONVERTED_SHA256`. Loading is strict: any missing, unexpected or mis-shaped tensor, or any
+    loader error, is refused.
+
+    ``from_pretrained`` reads ``model.safetensors`` in a directory, so the file is hard-linked (copied where
+    the file system refuses a link) under that name into a fresh temporary directory beside it (under the
+    system temporary directory if the snapshot directory is read-only), the staged file is hashed again, and
+    the directory is removed afterwards. The pickle source is never in that directory."""
+    import os
+    import shutil
+    import tempfile
+
+    from safetensors import safe_open
+
+    config = _checked_config(root)
+    name_or_path = config._name_or_path
+    with safe_open(str(weights_file), framework="pt") as handle:
+        file_keys = len(list(handle.keys()))
+    try:
+        staging_dir = tempfile.TemporaryDirectory(prefix=".load-", dir=weights_file.parent)
+    except OSError:  # a read-only snapshot directory: stage a copy under the system temporary directory
+        staging_dir = tempfile.TemporaryDirectory(prefix="deit-load-")
+    with staging_dir as staging:
+        staged = Path(staging) / STAGED_WEIGHTS_FILE
+        try:
+            os.link(weights_file, staged)
+        except OSError:
+            shutil.copyfile(weights_file, staged)
+        digest = _sha256(staged)
+        if digest != CONVERTED_SHA256:
+            raise ValueError(f"{weights_file.name}: sha256 {digest} != pinned {CONVERTED_SHA256}")
+        model, info = _staged_from_pretrained(Path(staging), config)
+    problems = {key: sorted(map(str, value)) for key, value in info.items() if value}
+    loaded_keys = len(model.state_dict())
+    if problems or loaded_keys != file_keys:
+        raise RuntimeError(
+            f"strict load of {weights_file.name} refused: {problems or ''} "
+            f"({file_keys} tensors in the file, {loaded_keys} in the model)"
+        )
+    model.config._name_or_path = name_or_path  # not the removed staging directory
+    return model
 
 
 def _write_converted(state: Mapping[str, Any], target: Path) -> None:
@@ -500,9 +574,10 @@ def convert_checkpoint(path: str | Path | None = None) -> dict[str, Any]:
     """Convert the verified ``pytorch_model.bin`` into the pinned safetensors file, once.
 
     The whole snapshot must pass `verify_snapshot` first. The pickle is read with
-    ``torch.load(..., weights_only=True)``, must be a flat dict of tensors, and must load into the model built
-    from ``config.json`` with ``strict=True``; the written file must then hash to `CONVERTED_SHA256`, or it is
-    deleted and the conversion refused. ViT ties no weights, so every tensor is kept under its own name."""
+    ``torch.load(..., weights_only=True)``, must be a flat dict of tensors, and is written under its own
+    names; the written file must hash to `CONVERTED_SHA256` and then pass the same
+    strict ``from_pretrained`` load as the serving path (`_load_converted`), or it is deleted and the
+    conversion refused. ViT ties no weights, so every tensor is kept under its own name."""
     root = Path(path) if path is not None else DEFAULT_WEIGHTS_DIR
     source = verify_snapshot(root)
     import torch
@@ -510,7 +585,6 @@ def convert_checkpoint(path: str | Path | None = None) -> dict[str, Any]:
     state = torch.load(root / WEIGHTS_FILE, map_location="cpu", weights_only=True)
     if not isinstance(state, dict) or any(not isinstance(v, torch.Tensor) for v in state.values()):
         raise ValueError(f"{WEIGHTS_FILE} did not unpickle to a flat state dict of tensors")
-    _build_from_config(root).load_state_dict(state, strict=True)
     target = root / CONVERTED_WEIGHTS_FILE
     partial = target.with_name(target.name + ".partial")
     _write_converted(state, partial)
@@ -520,16 +594,19 @@ def convert_checkpoint(path: str | Path | None = None) -> dict[str, Any]:
         raise ValueError(
             f"conversion of {WEIGHTS_FILE} hashed to {digest}, not the pinned {CONVERTED_SHA256}"
         )
+    try:
+        _load_converted(root, partial)
+    except Exception:
+        partial.unlink()
+        raise
     partial.replace(target)
     return {"source": source, "converted": verify_converted(root), "tensors": len(state)}
 
 
 def _load_pretrained(root: Path) -> Any:
-    """The model from ``config.json``, strict-loaded from the safetensors conversion (never the pickle)."""
-    from safetensors.torch import load_file
-
-    model = _build_from_config(root)
-    model.load_state_dict(load_file(str(root / CONVERTED_WEIGHTS_FILE)), strict=True)
+    """The model from ``config.json``, strict-loaded through ``from_pretrained`` from the safetensors
+    conversion (never the pickle)."""
+    model = _load_converted(root, root / CONVERTED_WEIGHTS_FILE)
     check_imagenet_groups(imagenet_labels(model))
     return model
 
@@ -915,7 +992,12 @@ class DeiTPipeline:
         }
 
     def apply_artifact(self, path: str | Path) -> None:
-        """Load adapter tensors onto this base, re-headed pipeline; refuse a tensor set that does not fit."""
+        """Load adapter tensors onto this base, re-headed pipeline; refuse a tensor set that does not fit.
+
+        An artifact written under another transformers major version carries that version's tensor names
+        (4.x ``vit.encoder.layer.N...``, 5.x ``vit.layers.N...``). When its names are not this model's own,
+        its tensors are re-saved as ``model.safetensors`` in a temporary directory and read through
+        ``from_pretrained``, which maps the 4.x ViT names onto the 5.x modules."""
         from safetensors.torch import load_file
 
         metadata = self.read_artifact_metadata(path)
@@ -926,6 +1008,8 @@ class DeiTPipeline:
             raise ValueError("artifact was exported against a different base checkpoint digest")
         tensors = load_file(str(path), device="cpu")
         prefixes = tuple(metadata["frozen_prefixes"])
+        if not set(tensors) <= set(self.model.state_dict()):
+            tensors = self._translated_artifact_tensors(tensors)
         result = self.model.load_state_dict(tensors, strict=False)
         if result.unexpected_keys:
             raise ValueError(
@@ -938,6 +1022,32 @@ class DeiTPipeline:
         self.adapted = True
         self.frozen_prefixes = prefixes
         self.source = f"artifact:{Path(path).name}"
+
+    def _translated_artifact_tensors(self, tensors: Mapping[str, Any]) -> dict[str, Any]:
+        """The artifact's tensors under this model's names, mapped by ``from_pretrained``; refuse any tensor
+        it cannot place."""
+        import copy
+        import tempfile
+
+        from safetensors.torch import save_file
+        from transformers.utils import logging as hf_logging
+
+        verbosity = hf_logging.get_verbosity()
+        hf_logging.set_verbosity_error()  # the backbone of a frozen adapter is expected to be missing
+        try:
+            with tempfile.TemporaryDirectory() as staging:
+                save_file(dict(tensors), str(Path(staging) / STAGED_WEIGHTS_FILE), metadata={"format": "pt"})
+                loaded, info = _staged_from_pretrained(Path(staging), copy.deepcopy(self.model.config))
+        finally:
+            hf_logging.set_verbosity(verbosity)
+        if info["unexpected_keys"] or info["mismatched_keys"] or info["error_msgs"]:
+            raise ValueError(
+                "artifact carries tensors the model does not have: "
+                f"{sorted(map(str, info['unexpected_keys']))[:5]} {list(info['mismatched_keys'])[:5]} "
+                f"{list(info['error_msgs'])[:2]}"
+            )
+        missing = set(info["missing_keys"])
+        return {name: value for name, value in loaded.state_dict().items() if name not in missing}
 
     @classmethod
     def load_artifact(
